@@ -1,0 +1,29 @@
+﻿# Build outputs
+/target/
+/dist/
+
+# WireGuard configs and secrets (never commit real keys)
+*.conf
+*.conf.*
+!.conf.example
+*.dpapi
+*.key
+*.pem
+*.wgb
+/configs/
+/test-configs/
+
+# Local app state
+wisp-state.txt
+wisp-journal.txt
+wisp-ui-state.txt
+
+# Local tools / editor
+.vscode/
+.idea/
+*.user
+*.log
+_stitch/
+_tmp_patch.py
+_p.py
+_t.py

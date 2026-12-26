@@ -1,0 +1,59 @@
+﻿[package]
+name = "k-vpn"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Ge?it - WireGuard yap?land?rma ?al??t?r?c? (boringtun + Wintun)"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "k_vpn"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wisp"
+path = "src/main.rs"
+# Testler kÃ¼tÃ¼phane hedeflerinde Ã§alÄ±ÅŸÄ±r; yÃ¶netici gerektiren manifest yalnÄ±zca asÄ±l ikiliye gÃ¶mÃ¼lÃ¼r.
+test = false
+
+[dependencies]
+base64 = "0.23.1"
+boringtun = "0.7.1"
+clap = { version = "4.6.10", features = ["derive"] }
+critical-section = { version = "1.2.0", features = ["std"] }
+ctrlc = "3.5.4"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+getrandom = "0.4.4"
+hickory-proto = "0.26.4"
+ipnet = "2.12.3"
+rfd = "0.15.4"
+thiserror = "2.0.24"
+tray-icon = "0.19.3"
+wintun = "0.5.1"
+zeroize = "1.9.2"
+
+[dependencies.windows]
+version = "0.101.0"
+features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Rpc",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
