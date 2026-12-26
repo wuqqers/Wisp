@@ -2,6 +2,10 @@
 
 Windows için küçük bir WireGuard istemcisi. Resmî WireGuard uygulamasını veya CLI araçlarını kullanmaz; standart bir WireGuard `.conf` dosyasını okuyup tüneli uygulamanın içinde çalıştırır.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="Wisp screenshot" width="360" />
+</p>
+
 > Durum: kişisel/deneysel bir proje. Üretim kullanımı için güvenlik denetimi yapılmadı.
 
 [Türkçe] | [English](README.md)

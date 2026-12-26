@@ -2,6 +2,10 @@
 
 A small WireGuard client for Windows. It does not use the official WireGuard app or CLI tools; it reads a standard WireGuard `.conf` file and runs the tunnel inside the app.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="Wisp screenshot" width="360" />
+</p>
+
 > Status: personal/experimental project. It has not been security-audited for production use.
 
 **English** | [Türkçe](README.tr.md)
