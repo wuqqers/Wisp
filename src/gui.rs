@@ -72,15 +72,17 @@ const TITLE_H: f32 = 36.0;
 const Y_LABEL: f32 = 52.0;
 const Y_FILE: f32 = 74.0;
 const Y_OPTIONS: f32 = 114.0;
-const Y_ACTION: f32 = 150.0;
-const Y_HELPER: f32 = 193.0;
-const Y_LINE: f32 = 223.0;
-const Y_LOG_HEAD: f32 = 234.0;
-const Y_LOG: f32 = 264.0;
+const Y_MTU: f32 = 142.0;
+const Y_ACTION: f32 = 176.0;
+const Y_HELPER: f32 = 219.0;
+const Y_LINE: f32 = 249.0;
+const Y_LOG_HEAD: f32 = 260.0;
+const Y_LOG: f32 = 290.0;
 
 const LOG_H: f32 = 132.0;
-const HEIGHT_CLOSED: f32 = 272.0;
+const HEIGHT_CLOSED: f32 = 298.0;
 const LOG_DRAWER: f32 = 140.0;
+const SETTINGS_H: f32 = 96.0;
 const CHOOSE_W: f32 = 98.0;
 
 const MAX_LOG_LINES: usize = 1000;
@@ -198,6 +200,11 @@ struct LogEntry {
 
 /// Reads the connection state from a tunnel log line.
 /// These strings must match what the tunnel module writes.
+fn extract_after<'a>(s: &'a str, needle: &str) -> Option<&'a str> {
+    let i = s.find(needle)?;
+    Some(&s[i + needle.len()..])
+}
+
 fn infer_state(line: &str) -> Option<ConnState> {
     const UP: [&str; 4] = [
         "Tünel etkin",
@@ -262,6 +269,9 @@ struct App {
     recent_open: bool,
     has_saved: bool,
     save_copy: bool,
+    mtu_input: String,
+    video_mode: bool,
+    settings_open: bool,
     elevated: bool,
 
     status: ConnState,
@@ -321,6 +331,9 @@ impl App {
             recent_open: false,
             has_saved: saved_copy_exists(),
             save_copy: false,
+            mtu_input: "1280".to_owned(),
+            video_mode: false,
+            settings_open: false,
             elevated: win::is_elevated(),
             status: ConnState::Disconnected,
             stopping: false,
@@ -390,6 +403,8 @@ impl App {
         self.connected_since = None;
         stop::reset();
 
+        let mtu_override = self.mtu_input.trim().parse::<u16>().ok().filter(|v| (576..=1500).contains(v));
+        let video_mode = self.video_mode;
         let sink = self.sink.clone();
         self.worker = Some(thread::spawn(move || {
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -403,7 +418,7 @@ impl App {
                 push_line(&sink, "Config loaded");
                 let _ = stop::install_handler();
                 let logger = Logger::with_sink(sink.clone());
-                match tunnel::connect(&config, logger) {
+                match tunnel::connect(&config, tunnel::ConnectOptions { mtu_override, video_mode }, logger) {
                     Ok(()) => {
                         push_line(&sink, "Stopped");
                         true
@@ -596,15 +611,17 @@ impl App {
 
     // --- Drawing -----------------------------------------------------------
 
-    fn draw(&mut self, ui: &mut Ui, log_t: f32, draw_border: bool) {
+    fn draw(&mut self, ui: &mut Ui, log_t: f32, settings_t: f32, draw_border: bool) {
         let window = ui.max_rect();
         paint_background(ui.painter(), window);
         let origin = window.min;
+        let lower = origin + vec2(0.0, SETTINGS_H * settings_t);
 
         self.draw_titlebar(ui, origin);
         self.draw_config(ui, origin);
-        self.draw_action(ui, origin);
-        self.draw_log(ui, origin, log_t);
+        self.draw_settings_inline(ui, origin, settings_t);
+        self.draw_action(ui, lower);
+        self.draw_log(ui, lower, log_t);
         // Drawn last, so it sits on top of everything else.
         self.draw_recent_popup(ui, origin);
 
@@ -625,7 +642,7 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
-        let painter = ui.painter();
+        let painter = ui.painter().clone();
         painter.rect_filled(bar, 0.0, TITLEBAR);
         painter.hline(
             bar.x_range(),
@@ -634,7 +651,7 @@ impl App {
         );
 
         let cy = bar.center().y;
-        paint_mark(painter, pos2(bar.left() + 14.0, cy - 7.0), 14.0 / 16.0);
+        paint_mark(&painter, pos2(bar.left() + 14.0, cy - 7.0), 14.0 / 16.0);
         painter.text(
             pos2(bar.left() + 36.0, cy),
             Align2::LEFT_CENTER,
@@ -645,7 +662,7 @@ impl App {
 
         // The pill hugs its text, so the gap to the buttons never changes.
         let label = painter.text(
-            pos2(bar.right() - 72.0, cy),
+            pos2(bar.right() - 98.0, cy),
             Align2::RIGHT_CENTER,
             self.status.word(),
             regular(12.0),
@@ -659,6 +676,15 @@ impl App {
         }
         painter.circle_filled(pos2(label.left() - 9.5, cy), 3.5, dot);
 
+        let settings = area(o, WIDTH - 90.0, 6.0, 26.0, 24.0);
+        let settings_resp = ui.interact(settings, ui.id().with("settings_btn"), Sense::click());
+        let settings_hot = settings_resp.hovered() || self.settings_open;
+        let settings_bg = if settings_hot { SURFACE_HOVER } else { CLEAR };
+        painter.rect_filled(settings, 4.0, settings_bg);
+        painter.text(settings.center(), Align2::CENTER_CENTER, "⚙", regular(13.0), if settings_hot { TEXT } else { TEXT2 });
+        if settings_resp.clicked() { self.settings_open = !self.settings_open; }
+        settings_resp.on_hover_text("Settings / stats");
+
         let minimize = area(o, WIDTH - 62.0, 6.0, 26.0, 24.0);
         if window_button(ui, minimize, "Minimize", false) {
             ui.ctx()
@@ -671,9 +697,9 @@ impl App {
         }
     }
 
-    fn draw_config(&mut self, ui: &Ui, o: Pos2) {
+    fn draw_config(&mut self, ui: &mut Ui, o: Pos2) {
         let idle = self.worker.is_none();
-        let painter = ui.painter();
+        let painter = ui.painter().clone();
 
         painter.text(
             o + vec2(LEFT, Y_LABEL + 8.0),
@@ -700,7 +726,7 @@ impl App {
             pos2(field.left() + 10.0, field.center().y),
             Align2::LEFT_CENTER,
             fit_middle(
-                painter,
+                &painter,
                 shown,
                 regular(12.5),
                 field.width() - 20.0 - arrow_space,
@@ -749,7 +775,7 @@ impl App {
         }
 
         // Text lines up with the right edge; the hover area extends past it.
-        let link_w = text_width(painter, "Use saved", regular(12.0)) + 12.0;
+        let link_w = text_width(&painter, "Use saved", regular(12.0)) + 12.0;
         let link_rect = area(o, LEFT + INNER + 6.0 - link_w, Y_OPTIONS, link_w, 22.0);
         let can_use = idle && self.has_saved && !using_saved;
         let load = button(
@@ -762,6 +788,16 @@ impl App {
             "Use saved",
         );
 
+        if checkbox(
+            ui,
+            o + vec2(LEFT, Y_MTU - 2.0),
+            "Video mode (auto optimize)",
+            self.video_mode,
+            idle,
+        ) {
+            self.video_mode = !self.video_mode;
+        }
+
         if field_clicked && has_menu {
             self.recent_open = !self.recent_open;
         } else if choose || field_clicked {
@@ -771,6 +807,59 @@ impl App {
             self.recent_open = false;
             self.use_saved();
         }
+    }
+
+    fn draw_settings_inline(&mut self, ui: &mut Ui, o: Pos2, t: f32) {
+        if t <= 0.01 {
+            return;
+        }
+        let top = o.y + Y_MTU + 24.0;
+        let h = SETTINGS_H * t;
+        let rect = Rect::from_min_size(pos2(o.x + LEFT, top), vec2(INNER, h - 6.0));
+        ui.set_clip_rect(rect);
+
+        let p = ui.painter().clone();
+        let y = top;
+        p.text(pos2(rect.left(), y + 8.0), Align2::LEFT_CENTER, "MTU", regular(11.5), TEXT2);
+        let mtu_rect = Rect::from_min_size(pos2(rect.left() + 34.0, y - 2.0), vec2(62.0, 24.0));
+        let mtu_resp = ui.put(
+            mtu_rect,
+            egui::TextEdit::singleline(&mut self.mtu_input)
+                .desired_width(54.0)
+                .font(regular(12.0))
+                .hint_text("1280"),
+        );
+        if mtu_resp.changed() {
+            self.mtu_input.retain(|c| c.is_ascii_digit());
+            self.mtu_input.truncate(4);
+        }
+        p.text(pos2(rect.left() + 104.0, y + 8.0), Align2::LEFT_CENTER, "Video mode: auto fallback", regular(10.5), TEXT3);
+
+        let (tx, rx, hs, port) = self.latest_stats();
+        p.text(pos2(rect.left(), y + 34.0), Align2::LEFT_CENTER, format!("Download: {rx}    Upload: {tx}"), regular(11.0), TEXT2);
+        p.text(pos2(rect.left(), y + 54.0), Align2::LEFT_CENTER, format!("Last handshake: {hs}"), regular(11.0), TEXT2);
+        p.text(pos2(rect.left(), y + 74.0), Align2::LEFT_CENTER, format!("Server port: {port}"), regular(11.0), TEXT2);
+
+        ui.set_clip_rect(ui.max_rect());
+    }
+
+    fn latest_stats(&self) -> (String, String, String, String) {
+        let mut tx = "-".to_string();
+        let mut rx = "-".to_string();
+        let mut hs = "-".to_string();
+        let mut port = "-".to_string();
+        for entry in self.log.iter().rev() {
+            let t = &entry.text;
+            if t.contains("TX ") && t.contains("RX ") {
+                // example: Durum: bağlı | sunucu portu 500 | TX 123 B | RX 456 B | son el sıkışma: 10 sn önce
+                if let Some(v) = extract_after(t, "TX ") { tx = v.split_whitespace().take(2).collect::<Vec<_>>().join(" "); }
+                if let Some(v) = extract_after(t, "RX ") { rx = v.split_whitespace().take(2).collect::<Vec<_>>().join(" "); }
+                if let Some(v) = extract_after(t, "son el sıkışma: ") { hs = v.trim().to_string(); }
+                if let Some(v) = extract_after(t, "sunucu portu ") { port = v.split('|').next().unwrap_or("-").trim().to_string(); }
+                break;
+            }
+        }
+        (tx, rx, hs, port)
     }
 
     fn draw_recent_popup(&mut self, ui: &Ui, o: Pos2) {
@@ -1063,7 +1152,9 @@ impl eframe::App for App {
 
         let log_t =
             ctx.animate_bool_with_time(egui::Id::new("log-drawer"), self.log_open, 0.14);
-        let height = (HEIGHT_CLOSED + LOG_DRAWER * log_t).round();
+        let settings_t =
+            ctx.animate_bool_with_time(egui::Id::new("settings-drawer"), self.settings_open, 0.14);
+        let height = (HEIGHT_CLOSED + LOG_DRAWER * log_t + SETTINGS_H * settings_t).round();
         if (height - self.window_height).abs() > 0.5 {
             self.window_height = height;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(WIDTH, height)));
@@ -1071,7 +1162,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
-            .show(ctx, |ui| self.draw(ui, log_t, !rounded));
+            .show(ctx, |ui| self.draw(ui, log_t, settings_t, !rounded));
 
         self.sync_tray(ctx);
 

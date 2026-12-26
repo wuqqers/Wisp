@@ -243,13 +243,25 @@ pub fn set_adapter_mtu(luid: NET_LUID_LH, mtu: u16) -> Result<(), NetError> {
         }
 
         row.NlMtu = u32::from(mtu);
-        // SAFETY: `row`, `GetIpInterfaceEntry` ile doldurulmu? ge?erli bir aray?z sat?r?d?r;
-        // yaln?zca `NlMtu` alan? de?i?tirilmi?tir ve i?aret?i ?a?r? boyunca ge?erlidir.
-        let code = unsafe { SetIpInterfaceEntry(&mut row) };
+        // SAFETY: `row`, `GetIpInterfaceEntry` ile doldurulmus gecerli bir arayuz satiridir;
+        // yalnizca MTU ayarlanmistir ve isaretci cagri boyunca gecerlidir.
+        let mut code = unsafe { SetIpInterfaceEntry(&mut row) };
+        if code.0 == 87 {
+            // Bazi Windows surumlerinde GetIpInterfaceEntry ile gelen satir 87 donebiliyor.
+            // Minimal satirla yeniden dene.
+            let mut row2 = MIB_IPINTERFACE_ROW::default();
+            // SAFETY: row2 yerel, yazilabilir; InitializeIpInterfaceEntry alanlari baslatir.
+            unsafe { InitializeIpInterfaceEntry(&mut row2) };
+            row2.Family = family;
+            row2.InterfaceLuid = luid;
+            row2.NlMtu = u32::from(mtu);
+            // SAFETY: row2 gecerli ve cagri boyunca yasiyor.
+            code = unsafe { SetIpInterfaceEntry(&mut row2) };
+        }
         if family == AF_INET {
             check(code, "SetIpInterfaceEntry (MTU)")?;
         } else if code.0 != 0 {
-            // IPv6 MTU ayar? ba?ar?s?z olursa IPv4 t?neli i?in ?l?mc?l de?ildir.
+            // IPv6 MTU ayari basarisiz olursa IPv4 tuneli icin olumcul degildir.
         }
     }
     Ok(())

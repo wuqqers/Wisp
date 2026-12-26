@@ -27,8 +27,10 @@ Wisp bu yöntemi tek bir uygulamada topluyor. Config'ini seçip **Bağlan**'a ba
 - Başarıyı "handshake oldu" olarak değil, "tünelden gerçek DNS cevabı geldi" olarak kabul eder.
 - Trafiği `0.0.0.0/1` + `128.0.0.0/1` ile tünelden geçirir (full tunnel).
 - Windows WFP ile temel kill switch uygular (dinamik oturum; kalıcı filtre bırakmaz).
-- Bağlantı koparsa otomatik yeniden dener.
+- Bağlantı koparsa otomatik yeniden dener (backoff ile).
 - Sistem tepsisine küçülür ve bağlantı durumunu gösterir.
+- **Video mode** (tek anahtar): portları dener ve en düşük gecikmeliyi seçer, UDP/Wintun bekleme yolunu düşük gecikmeli hale getirir, MTU fallback uygular.
+- **Ayarlar çekmecesi**: MTU override, indirme/yükleme sayaçları, son el sıkışma ve seçili server port.
 
 ## Güvenlik / gizlilik notları
 

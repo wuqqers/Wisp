@@ -7,7 +7,7 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use thiserror::Error;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::IpHelper::{MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW};
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::GUID;
 use wintun::Session;
 
@@ -34,9 +34,8 @@ pub const SERVER_PORT_CANDIDATES: [u16; 6] = [443, 88, 1224, 4500, 500, 51820];
 pub const HANDSHAKE_DNS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Her sunucu portu için kaç farklı yerel UDP portu denenecek.
 pub const LOCAL_PORT_ATTEMPTS_PER_SERVER: usize = 10;
-const RECONNECT_DELAY: Duration = Duration::from_secs(15);
 const TIMER_INTERVAL: Duration = Duration::from_millis(100);
-const WINTUN_WAIT_MS: u32 = 25;
+const WINTUN_WAIT_MS: u32 = 5;
 const PACKET_BUFFER_SIZE: usize = 65_536;
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -169,7 +168,7 @@ impl OsState {
         })
     }
 
-    fn activate(&mut self, config: &Config, logger: &Logger) -> Result<(), TunnelError> {
+    fn activate(&mut self, config: &Config, mtu: u16, video_mode: bool, logger: &Logger) -> Result<(), TunnelError> {
         let adapter = self
             .adapter
             .as_ref()
@@ -188,11 +187,28 @@ impl OsState {
         }
 
         // MTU: adresler eklendikten sonra ayarla (bazı Windows sürümlerinde adres öncesi ERROR_INVALID_PARAMETER döner).
-        if let Err(error) = set_adapter_mtu(adapter.luid(), config.mtu) {
-            logger.warn(format!(
-                "MTU {mtu} ayarlanamadı; varsayılan MTU ile devam ediliyor ({error})",
-                mtu = config.mtu
-            ));
+        // MTU: adresler eklendikten sonra ayarla.
+        let mut mtu_candidates = vec![mtu];
+        if video_mode {
+            for cand in [1280u16, 1200u16, 1380u16] {
+                if !mtu_candidates.contains(&cand) { mtu_candidates.push(cand); }
+            }
+        }
+        let mut mtu_applied = false;
+        for cand in mtu_candidates {
+            match set_adapter_mtu(adapter.luid(), cand) {
+                Ok(()) => {
+                    if cand != mtu { logger.info(format!("MTU {cand} uygulandi (fallback)")); }
+                    mtu_applied = true;
+                    break;
+                }
+                Err(error) => {
+                    logger.warn(format!("MTU {cand} ayarlanamadi: {error}"));
+                }
+            }
+        }
+        if !mtu_applied {
+            logger.warn("MTU uygulanamadi; varsayilan MTU ile devam ediliyor");
         }
 
         let mut v4_routes = add_ipv4_tunnel_routes(adapter, index)?;
@@ -265,6 +281,22 @@ struct Established {
     server_port: u16,
 }
 
+fn tune_udp_socket(socket: &UdpSocket) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF, SOL_SOCKET, SOCKET, setsockopt};
+        let raw = SOCKET(socket.as_raw_socket() as usize);
+        let buf: i32 = 4 * 1024 * 1024;
+        let bytes = buf.to_ne_bytes();
+        // SAFETY: raw WinSock socket handle is valid for the socket lifetime; bytes points to i32.
+        unsafe {
+            let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&bytes));
+            let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(&bytes));
+        }
+    }
+}
+
 fn bind_random_socket(used_ports: &mut Vec<u16>) -> Result<(UdpSocket, u16), TunnelError> {
     let mut last_error = None;
     for _ in 0..64 {
@@ -272,11 +304,12 @@ fn bind_random_socket(used_ports: &mut Vec<u16>) -> Result<(UdpSocket, u16), Tun
             return Err(TunnelError::Stopped);
         }
         let port = choose_unused_local_port(used_ports)?;
-        // Başarısız olsa bile portu kullanılmış say: aynı oturumda tekrar seçilmez.
+        // Basarisiz olsa bile portu kullanilmis say: ayni oturumda tekrar secilmez.
         used_ports.push(port);
         match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)) {
             Ok(socket) => {
                 socket.set_nonblocking(false)?;
+                tune_udp_socket(&socket);
                 return Ok((socket, port));
             }
             Err(error) => last_error = Some(error),
@@ -285,7 +318,7 @@ fn bind_random_socket(used_ports: &mut Vec<u16>) -> Result<(UdpSocket, u16), Tun
     Err(TunnelError::Socket(last_error.unwrap_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
-            "uygun yerel UDP portu bulunamadı",
+            "uygun yerel UDP portu bulunamadi",
         )
     })))
 }
@@ -444,7 +477,17 @@ fn probe_server_port(
 /// değişikliklerini temizler. Ctrl+C `stop` üzerinden işlenir.
 /// Tüneli kurar, doğrular, veri yolunu çalıştırır ve her çıkışta işletim sistemi
 /// değişikliklerini temizler. Ctrl+C `stop` üzerinden işlenir.
-pub fn connect(config: &Config, logger: Logger) -> Result<(), TunnelError> {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConnectOptions {
+    pub mtu_override: Option<u16>,
+    pub video_mode: bool,
+}
+
+pub fn connect(config: &Config, options: ConnectOptions, logger: Logger) -> Result<(), TunnelError> {
+    let mtu_override = options.mtu_override;
+    let fastest_port = options.video_mode;
+    let video_mode = options.video_mode;
+    let mtu = mtu_override.unwrap_or(config.mtu);
     let endpoint_ip = resolve_endpoint(&config.endpoint)?;
     logger.info(format!(
         "Yapılandırma doğrulandı: endpoint {} IPv4 {} olarak çözümlendi; yapılandırılan port {} yerine aday sırası {:?} kullanılacak",
@@ -486,7 +529,7 @@ pub fn connect(config: &Config, logger: Logger) -> Result<(), TunnelError> {
             config.mtu
         ));
 
-        let established = match establish_tunnel(config, endpoint_ip, &server_order, &logger) {
+        let established = match establish_tunnel(config, endpoint_ip, &server_order, fastest_port, &logger) {
             Ok(v) => v,
             Err(TunnelError::Stopped) => {
                 os_state.deactivate(&logger);
@@ -496,7 +539,7 @@ pub fn connect(config: &Config, logger: Logger) -> Result<(), TunnelError> {
             Err(error) => {
                 os_state.deactivate(&logger);
                 logger.warn(format!("Bağlantı kurulamadı: {error}"));
-                wait_reconnect(&logger)?;
+                wait_reconnect(&logger, attempt)?;
                 continue;
             }
         };
@@ -513,10 +556,10 @@ pub fn connect(config: &Config, logger: Logger) -> Result<(), TunnelError> {
             established.local_port, established.server_port
         ));
 
-        if let Err(error) = os_state.activate(config, &logger) {
+        if let Err(error) = os_state.activate(config, mtu, video_mode, &logger) {
             logger.error(format!("Tünel etkinleştirilemedi: {error}"));
             os_state.deactivate(&logger);
-            wait_reconnect(&logger)?;
+            wait_reconnect(&logger, attempt)?;
             continue;
         }
 
@@ -550,7 +593,7 @@ pub fn connect(config: &Config, logger: Logger) -> Result<(), TunnelError> {
             Err(error) => {
                 logger.error(format!("Kill switch etkinleştirilemedi: {error}"));
                 os_state.deactivate(&logger);
-                wait_reconnect(&logger)?;
+                wait_reconnect(&logger, attempt)?;
                 continue;
             }
         };
@@ -566,7 +609,7 @@ pub fn connect(config: &Config, logger: Logger) -> Result<(), TunnelError> {
                 let error = TunnelError::from(error);
                 logger.error(format!("Wintun oturumu başlatılamadı: {error}"));
                 os_state.deactivate(&logger);
-                wait_reconnect(&logger)?;
+                wait_reconnect(&logger, attempt)?;
                 continue;
             }
         };
@@ -577,6 +620,7 @@ pub fn connect(config: &Config, logger: Logger) -> Result<(), TunnelError> {
             session,
             endpoint_ip,
             established.server_port,
+            video_mode,
             &logger,
         );
         os_state.deactivate(&logger);
@@ -595,7 +639,7 @@ pub fn connect(config: &Config, logger: Logger) -> Result<(), TunnelError> {
                 logger.warn(format!("Bağlantı koptu: {error}"));
             }
         }
-        wait_reconnect(&logger)?;
+        wait_reconnect(&logger, attempt)?;
     }
 }
 
@@ -614,12 +658,10 @@ fn ordered_server_ports(saved: Option<u16>) -> Vec<u16> {
     ports
 }
 
-fn wait_reconnect(logger: &Logger) -> Result<(), TunnelError> {
-    logger.info(format!(
-        "{} sn sonra yeniden bağlanılacak",
-        RECONNECT_DELAY.as_secs()
-    ));
-    let deadline = Instant::now() + RECONNECT_DELAY;
+fn wait_reconnect(logger: &Logger, attempt: u32) -> Result<(), TunnelError> {
+    let delay_secs = (5u64.saturating_mul(attempt as u64)).clamp(5, 20);
+    logger.info(format!("{delay_secs} sn sonra yeniden bağlanılacak"));
+    let deadline = Instant::now() + Duration::from_secs(delay_secs);
     while Instant::now() < deadline {
         if stop::is_stop_requested() {
             return Err(TunnelError::Stopped);
@@ -633,10 +675,12 @@ fn establish_tunnel(
     config: &Config,
     endpoint_ip: Ipv4Addr,
     server_ports: &[u16],
+    fastest_port: bool,
     logger: &Logger,
 ) -> Result<Established, TunnelError> {
     let mut used_ports = Vec::new();
     let mut last_error: Option<TunnelError> = None;
+    let mut best: Option<(Established, Duration, u16)> = None;
     for (index, &server_port) in server_ports.iter().enumerate() {
         if stop::is_stop_requested() {
             return Err(TunnelError::Stopped);
@@ -646,12 +690,29 @@ fn establish_tunnel(
             index + 1,
             server_ports.len()
         ));
+        let mut port_ok = false;
         for attempt in 1..=LOCAL_PORT_ATTEMPTS_PER_SERVER {
             if stop::is_stop_requested() {
                 return Err(TunnelError::Stopped);
             }
+            let started = Instant::now();
             match probe_server_port(config, endpoint_ip, server_port, &mut used_ports, logger) {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    let elapsed = started.elapsed();
+                    if !fastest_port {
+                        return Ok(value);
+                    }
+                    logger.info(format!(
+                        "Port {server_port} başarılı ({:.1} sn). En hızlı port seçimi için diğer portlar da denenecek.",
+                        elapsed.as_secs_f32()
+                    ));
+                    let is_best = best.as_ref().map(|(_, d, _)| elapsed < *d).unwrap_or(true);
+                    if is_best {
+                        best = Some((value, elapsed, server_port));
+                    }
+                    port_ok = true;
+                    break;
+                }
                 Err(TunnelError::Stopped) => return Err(TunnelError::Stopped),
                 Err(error) => {
                     logger.warn(format!(
@@ -661,6 +722,13 @@ fn establish_tunnel(
                 }
             }
         }
+        if port_ok && fastest_port {
+            continue;
+        }
+    }
+    if let Some((value, elapsed, port)) = best {
+        logger.info(format!("En hızlı port seçildi: {port} ({:.1} sn)", elapsed.as_secs_f32()));
+        return Ok(value);
     }
     Err(last_error.unwrap_or(TunnelError::ProbeConfig))
 }
@@ -671,6 +739,7 @@ fn run_data_loop(
     session: Arc<Session>,
     endpoint_ip: Ipv4Addr,
     server_port: u16,
+    video_mode: bool,
     logger: &Logger,
 ) -> Result<(), TunnelError> {
     socket.set_read_timeout(None)?;
@@ -678,6 +747,30 @@ fn run_data_loop(
     let endpoint = SocketAddrV4::new(endpoint_ip, server_port);
     let read_event_raw = session.get_read_wait_event().map_err(NetError::Wintun)?;
     let read_event = HANDLE(read_event_raw as *mut core::ffi::c_void);
+
+    // Video mode: UDP socket + Wintun event birlikte beklenir (daha düşük latency/jitter).
+    let mut ws_event: Option<windows::Win32::Networking::WinSock::WSAEVENT> = None;
+    if video_mode {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows::Win32::Networking::WinSock::{
+                FD_CLOSE, FD_READ, SOCKET, WSACreateEvent, WSAEventSelect,
+            };
+            // SAFETY: socket bu döngü boyunca yaşıyor; raw handle geçerli.
+            unsafe {
+                if let Ok(ev) = WSACreateEvent() {
+                    let sock = SOCKET(socket.as_raw_socket() as usize);
+                    let rc = WSAEventSelect(sock, Some(ev), (FD_READ | FD_CLOSE) as i32);
+                    if rc == 0 {
+                        ws_event = Some(ev);
+                    } else {
+                        let _ = windows::Win32::Networking::WinSock::WSACloseEvent(ev);
+                    }
+                }
+            }
+        }
+    }
 
     let mut out = vec![0u8; PACKET_BUFFER_SIZE];
     let mut inbound = vec![0u8; PACKET_BUFFER_SIZE];
@@ -803,7 +896,27 @@ fn run_data_loop(
         // SAFETY: `read_event`, Wintun oturumu hâlâ yaşarken `get_read_wait_event` tarafından
         // döndürülmüş geçerli bir çekirdek olay tutamacıdır. 25 ms'lik bekleme tutamacı kapatmaz,
         // sahipliğini almaz ve yalnızca sinyal durumunu gözlemler.
-        let _ = unsafe { WaitForSingleObject(read_event, WINTUN_WAIT_MS) };
+        if let Some(ws_ev) = ws_event {
+            use windows::Win32::Networking::WinSock::{SOCKET, WSAEnumNetworkEvents, WSANETWORKEVENTS};
+            use std::os::windows::io::AsRawSocket;
+            let handles = [read_event, HANDLE(ws_ev.0 as *mut core::ffi::c_void)];
+            // SAFETY: iki handle da gecerli; dizi cagri boyunca yasiyor.
+            let _ = unsafe { WaitForMultipleObjects(&handles, false, WINTUN_WAIT_MS) };
+            // SAFETY: socket ve event gecerli; network events sifirlanir.
+            unsafe {
+                let mut ne = WSANETWORKEVENTS::default();
+                let sock = SOCKET(socket.as_raw_socket() as usize);
+                let _ = WSAEnumNetworkEvents(sock, ws_ev, &mut ne);
+            }
+        } else {
+            // SAFETY: read_event gecerli Wintun olay tutamaci; kisa bekleme.
+            let _ = unsafe { WaitForSingleObject(read_event, WINTUN_WAIT_MS) };
+        }
+    }
+
+    if let Some(ws_ev) = ws_event {
+        // SAFETY: event WSA tarafindan olusturuldu ve bir kez kapatiliyor.
+        unsafe { let _ = windows::Win32::Networking::WinSock::WSACloseEvent(ws_ev); }
     }
 
     Ok(())

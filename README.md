@@ -27,8 +27,10 @@ Wisp bundles this workaround into a single app. You pick your config and press *
 - Treats success as "real DNS answer through the tunnel", not just "handshake completed".
 - Routes traffic through the tunnel with `0.0.0.0/1` + `128.0.0.0/1` (full tunnel).
 - Applies a basic Windows WFP kill switch (dynamic session; no persistent filters left behind).
-- Retries automatically when the connection drops.
+- Retries automatically when the connection drops (with backoff).
 - Minimizes to the system tray and shows connection status.
+- **Video mode** (single toggle): probes ports and picks the lowest-latency one, uses a lower-latency UDP/Wintun wait path, and applies MTU fallbacks automatically.
+- **Settings drawer**: MTU override, download/upload counters, last handshake, and selected server port.
 
 ## Security / privacy notes
 

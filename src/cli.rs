@@ -80,7 +80,7 @@ fn run() -> Result<(), AppError> {
             stop::reset();
             stop::install_handler()?;
             let logger = Logger::console();
-            let result = tunnel::connect(&config, logger);
+            let result = tunnel::connect(&config, tunnel::ConnectOptions::default(), logger);
             result.map_err(AppError::Tunnel)
         }
     }
